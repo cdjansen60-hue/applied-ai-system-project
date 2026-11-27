@@ -19,6 +19,10 @@ KNOWLEDGE_DIR = Path(__file__).parent / "knowledge"
 META_KEYS = {"species", "age", "category", "frequency", "duration_min"}
 STOPWORDS = {"a", "an", "and", "the", "of", "to", "for", "is", "are", "in", "on",
              "or", "with", "my", "me", "set", "up", "it", "your", "as", "be"}
+# Words that describe "make me a plan" but say nothing about the topic. A query made only
+# of these is a broad request, so every chunk for the pet's species/age is a candidate.
+GENERIC = {"routine", "schedule", "plan", "care", "weekly", "daily", "monthly", "yearly",
+           "everything", "all", "need", "needs", "help", "create", "make", "build", "pet"}
 
 
 @dataclass
@@ -41,6 +45,7 @@ class Result:
 
 def tokenize(text: str) -> list[str]:
     words = re.findall(r"[a-z]+", text.lower())
+    words = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words]
     return [w for w in words if w not in STOPWORDS and len(w) > 1]
 
 
@@ -89,17 +94,23 @@ class Retriever:
         return dot / norm if norm else 0.0
 
     def search(self, query: str, species: str = "any", age: str = "any", k: int = 5) -> list[Result]:
-        """Return up to k chunks ranked by score. Chunks for a different species/age are excluded.
+        """Return up to k chunks ranked by score. Chunks for a different species/age are excluded,
+        and so are chunks sharing no words with a topical query.
 
         score = 0.6 * text similarity + 0.2 * exact species match + 0.2 * exact age match
         """
         species, age = species.lower(), age.lower()
-        q = self._vector(Counter(tokenize(query)))
+        tokens = tokenize(query)
+        broad = all(t in GENERIC for t in tokens)  # no topic words: rank on metadata only
+        q = self._vector(Counter(tokens))
         results: list[Result] = []
         for chunk, doc in zip(self.chunks, self._docs):
             if chunk.species not in ("any", species) or chunk.age not in ("any", age):
                 continue
-            score = (0.6 * self._cosine(q, self._vector(doc))
+            sim = self._cosine(q, self._vector(doc))
+            if sim == 0 and not broad:
+                continue  # topic words given, but this chunk shares none of them
+            score = (0.6 * sim
                      + 0.2 * (chunk.species == species)
                      + 0.2 * (chunk.age == age))
             results.append(Result(chunk, round(score, 3)))

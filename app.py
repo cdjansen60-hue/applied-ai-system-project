@@ -1,8 +1,13 @@
+import logging
 from datetime import date, time
 
 import streamlit as st
 
 from pawpal_system import Frequency, Owner, Pet, Priority, Scheduler, Task
+from planner import plan
+from retriever import Retriever
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 st.set_page_config(page_title="PawPal+", page_icon="🐾", layout="centered")
 
@@ -21,6 +26,8 @@ for their pet(s) based on constraints like time, priority, and preferences.
 if "owner" not in st.session_state:
     st.session_state.owner = Owner("Jordan")
 owner: Owner = st.session_state.owner
+if "retriever" not in st.session_state:
+    st.session_state.retriever = Retriever()
 scheduler = Scheduler(owner)
 
 owner.name = st.text_input("Owner name", value=owner.name)
@@ -83,6 +90,55 @@ else:
                     )
                 )
                 st.success(f"Scheduled {description.strip()} for {pet_choice}.")
+
+st.divider()
+
+st.subheader("AI Care Planner")
+st.caption("Describes a goal; PawPal+ retrieves care guidelines for your pet and proposes tasks "
+           "for you to review. Nothing is scheduled until you approve it. General guidelines only, "
+           "not veterinary advice.")
+if not owner.pets:
+    st.info("Add a pet first.")
+else:
+    with st.form("ai_plan"):
+        col1, col2 = st.columns([1, 3])
+        with col1:
+            plan_pet = st.selectbox("Pet", [p.name for p in owner.pets], key="plan_pet")
+        with col2:
+            plan_request = st.text_input("What should I plan?", placeholder="e.g. daily walks and feeding")
+        plan_start = st.date_input("Start date", value=date.today())
+        generate = st.form_submit_button("Generate plan")
+    if generate:
+        st.session_state.plan_id = st.session_state.get("plan_id", 0) + 1
+        st.session_state.plan = (plan_pet, plan(plan_request, owner.get_pet(plan_pet),
+                                                st.session_state.retriever, plan_start))
+
+    if "plan" in st.session_state:
+        target_name, result = st.session_state.plan
+        render = {"ok": st.success, "refused": st.error, "low_confidence": st.warning}[result.status]
+        render(result.message)
+        pid = st.session_state.plan_id
+        picks = []
+        for i, prop in enumerate(result.proposals):
+            t = prop.task
+            col1, col2 = st.columns([4, 1], vertical_alignment="center")
+            with col1:
+                keep = st.checkbox(
+                    f"{t.description}: {t.duration_minutes} min, {t.frequency.value}, {t.priority.value} priority",
+                    value=True, key=f"keep_{pid}_{i}")
+                st.caption(f"Source: {prop.source} | confidence {prop.confidence:.2f}")
+                st.caption(prop.reason)
+            with col2:
+                t.start_time = st.time_input("Start", value=t.start_time, key=f"time_{pid}_{i}")
+            if keep:
+                picks.append(t)
+        if result.proposals and st.button(f"Approve {len(picks)} selected task(s)", disabled=not picks):
+            pet = owner.get_pet(target_name)
+            for t in picks:
+                pet.add_task(t)
+            st.session_state.flash = f"Added {len(picks)} AI-proposed task(s) to {target_name}."
+            del st.session_state["plan"]
+            st.rerun()
 
 st.divider()
 
