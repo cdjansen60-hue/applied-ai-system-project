@@ -1,0 +1,39 @@
+flowchart TD
+    User([Pet owner]) -->|"1. pet + request"| UI["Streamlit UI<br/>app.py"]
+
+    subgraph AI["AI care planner - planner.py"]
+        direction TB
+        G1{"Medical guardrail<br/>blocklist"}
+        G2{"Topic allowlist<br/>known care words?"}
+        R["Retriever<br/>TF-IDF + species/age filter<br/>retriever.py"]
+        G3{"Confidence gate<br/>score >= 0.30"}
+        P["Proposal builder<br/>Task + source + confidence<br/>dedupe + validation"]
+        G1 -->|pass| G2 -->|pass| R --> G3 -->|pass| P
+    end
+
+    KB[("Knowledge base<br/>knowledge/*.md<br/>25 guideline chunks")] --> R
+    UI -->|"2. plan(request, pet)"| G1
+
+    G1 -->|"medical"| Refuse["refused:<br/>ask your vet"]
+    G2 -->|"no care topic"| OOS["out_of_scope"]
+    G3 -->|"too low"| Low["low_confidence:<br/>propose nothing"]
+
+    P -->|"3. proposals with citations"| Review{{"HUMAN CHECK<br/>user reviews, edits times,<br/>approves or rejects"}}
+    Refuse --> UI
+    OOS --> UI
+    Low --> UI
+    Review -->|"4. approved tasks only"| Sched["Scheduler<br/>pawpal_system.py<br/>sorting, conflicts, recurrence"]
+    Sched -->|"5. schedule + warnings"| UI
+
+    Logs[/"Logging<br/>requests, refusals, scores"/]
+    G1 -.-> Logs
+    R -.-> Logs
+    P -.-> Logs
+
+    subgraph QA["Automated checks"]
+        Tests["pytest<br/>49 tests"]
+        Eval["eval.py<br/>14 scenarios<br/>assets/eval_results.md"]
+    end
+    Tests -.->|"verifies"| AI
+    Tests -.->|"verifies"| Sched
+    Eval -.->|"scores"| AI
