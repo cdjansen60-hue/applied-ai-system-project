@@ -11,11 +11,11 @@ from dataclasses import dataclass, field
 from datetime import date, time
 
 from pawpal_system import Frequency, Pet, Priority, Task
-from retriever import Retriever, tokenize
+from retriever import GENERIC, Retriever, tokenize
 
 logger = logging.getLogger(__name__)
 
-MIN_CONFIDENCE = 0.35
+MIN_CONFIDENCE = 0.30
 MAX_PROPOSALS = 6
 
 # Guardrail: requests we will not answer from general guidelines.
@@ -31,9 +31,26 @@ DEFAULT_START = {"walk": time(7, 30), "feeding": time(8, 0), "play": time(18, 0)
                  "training": time(17, 0), "grooming": time(19, 0),
                  "medication": time(9, 0), "vet": time(10, 0)}
 HIGH_PRIORITY = {"medication", "vet"}
-CATEGORY_ALIASES = {"meds": "medication", "medicine": "medication", "food": "feeding",
-                    "meal": "feeding", "meals": "feeding", "groom": "grooming",
-                    "brush": "grooming", "brushing": "grooming", "bath": "grooming"}
+# Keys are in tokenized form (plurals stripped), the same form tokenize() produces.
+CATEGORY_ALIASES = {"med": "medication", "medicine": "medication", "food": "feeding",
+                    "meal": "feeding", "groom": "grooming", "brush": "grooming",
+                    "brushing": "grooming", "bath": "grooming"}
+
+
+# Words that name a pet or an age group, not a care topic. They never count toward the allowlist.
+NON_TOPIC = {"dog", "cat", "puppy", "kitten", "adult", "senior", "any", "pet", "pets"}
+
+
+def topic_vocabulary(retriever: Retriever) -> set[str]:
+    """Allowlist: every word the planner recognizes as a care topic.
+
+    Built from the knowledge base (chunk titles and categories), the category aliases,
+    and generic planning words ("routine", "schedule"). Anything else is out of scope.
+    """
+    vocab = set(DEFAULT_START) | set(CATEGORY_ALIASES) | GENERIC
+    for c in retriever.chunks:
+        vocab.update(tokenize(f"{c.title} {c.category}"))
+    return vocab - NON_TOPIC
 
 
 @dataclass
@@ -46,7 +63,7 @@ class Proposal:
 
 @dataclass
 class PlanResult:
-    status: str  # "ok" | "refused" | "low_confidence"
+    status: str  # "ok" | "refused" | "out_of_scope" | "low_confidence"
     message: str
     proposals: list[Proposal] = field(default_factory=list)
 
@@ -74,9 +91,17 @@ def plan(request: str, pet: Pet, retriever: Retriever, start_date: date | None =
         logger.warning("Refused medical request for %s: %r", pet.name, request)
         return PlanResult("refused", REFUSAL_MESSAGE)
 
+    if not set(tokenize(request)) & topic_vocabulary(retriever):
+        logger.info("Out of scope for %s: %r", pet.name, request)
+        return PlanResult("out_of_scope",
+                          "That doesn't look like a care-routine request, so I can't help with it. "
+                          "Try naming a task such as walks, feeding, grooming, or a vet visit.")
+
     species, bucket = pet.species.lower(), age_bucket(pet.species, pet.age)
     wanted = _requested_categories(request)
-    results = [r for r in retriever.search(request, species, bucket, k=20)
+    # Alias words ("meds") are expanded to their category name so retrieval can match them.
+    query = f"{request} {' '.join(sorted(wanted))}"
+    results = [r for r in retriever.search(query, species, bucket, k=20)
                if r.score >= MIN_CONFIDENCE and (not wanted or r.chunk.category in wanted)]
     if not results:
         logger.info("Low confidence for %s: %r", pet.name, request)

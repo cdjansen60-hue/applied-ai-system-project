@@ -115,7 +115,8 @@ else:
 
     if "plan" in st.session_state:
         target_name, result = st.session_state.plan
-        render = {"ok": st.success, "refused": st.error, "low_confidence": st.warning}[result.status]
+        render = {"ok": st.success, "refused": st.error, "out_of_scope": st.warning,
+                  "low_confidence": st.warning}[result.status]
         render(result.message)
         pid = st.session_state.plan_id
         picks = []
