@@ -224,3 +224,20 @@ def test_identical_looking_tasks_stay_distinct(household):
 
     assert mochi.tasks == [a]
     assert a.pet is mochi and b.pet is None
+
+
+def _complete_and_get_next(household, frequency, start):
+    _, mochi, _, scheduler = household
+    task = Task("meds", "Recurring", time(9, 0), start, frequency=frequency)
+    mochi.add_task(task)
+    return scheduler.mark_task_complete(task)
+
+
+def test_monthly_recurrence_clamps_to_month_end(household):
+    assert _complete_and_get_next(household, Frequency.MONTHLY, date(2025, 1, 31)).due_date == date(2025, 2, 28)
+    assert _complete_and_get_next(household, Frequency.MONTHLY, date(2025, 12, 15)).due_date == date(2026, 1, 15)
+
+
+def test_yearly_recurrence_handles_leap_day(household):
+    assert _complete_and_get_next(household, Frequency.YEARLY, date(2024, 2, 29)).due_date == date(2025, 2, 28)
+    assert _complete_and_get_next(household, Frequency.YEARLY, date(2025, 6, 10)).due_date == date(2026, 6, 10)

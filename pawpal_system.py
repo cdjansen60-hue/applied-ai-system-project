@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import date, time, timedelta
@@ -22,6 +23,8 @@ class Frequency(StrEnum):
     ONCE = "once"
     DAILY = "daily"
     WEEKLY = "weekly"
+    MONTHLY = "monthly"
+    YEARLY = "yearly"
 
 
 # How far ahead the next occurrence of a recurring task is scheduled.
@@ -29,6 +32,25 @@ RECURRENCE_INTERVALS = {
     Frequency.DAILY: timedelta(days=1),
     Frequency.WEEKLY: timedelta(weeks=1),
 }
+
+
+def _add_months(d: date, months: int) -> date:
+    """Add calendar months, clamping the day (Jan 31 + 1 month -> Feb 28/29)."""
+    index = d.year * 12 + d.month - 1 + months
+    year, month = divmod(index, 12)
+    month += 1
+    return d.replace(year=year, month=month, day=min(d.day, calendar.monthrange(year, month)[1]))
+
+
+def next_due_date(due: date, frequency: Frequency) -> date | None:
+    """Return the next occurrence's date, or None for a one-off task."""
+    if frequency in RECURRENCE_INTERVALS:
+        return due + RECURRENCE_INTERVALS[frequency]
+    if frequency == Frequency.MONTHLY:
+        return _add_months(due, 1)
+    if frequency == Frequency.YEARLY:
+        return _add_months(due, 12)
+    return None
 
 
 # eq=False: tasks compare by identity, so two identical-looking tasks stay distinct
@@ -141,7 +163,7 @@ class Scheduler:
         ]
 
     def mark_task_complete(self, task: Task) -> Task | None:
-        """Complete a task; for daily/weekly tasks, schedule and return the next occurrence.
+        """Complete a task; for recurring tasks, schedule and return the next occurrence.
 
         The next due date is counted from the task's own due date (not today), so a
         series never skips or duplicates a day. Completing an already-completed task
@@ -150,10 +172,10 @@ class Scheduler:
         if task.completed:
             return None
         task.mark_complete()
-        interval = RECURRENCE_INTERVALS.get(task.frequency)
-        if interval is None:
+        next_date = next_due_date(task.due_date, task.frequency)
+        if next_date is None:
             return None
-        next_task = replace(task, due_date=task.due_date + interval, completed=False, pet=None)
+        next_task = replace(task, due_date=next_date, completed=False, pet=None)
         task.pet.add_task(next_task)
         return next_task
 
