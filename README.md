@@ -1,170 +1,143 @@
-# PawPal+ (Module 2 Project)
+# PawPal+ AI Care Planner
 
-**PawPal+** is a pet-care planner for a busy owner with one or more pets. It tracks care tasks (walks, feeding, medication, vet visits, grooming), builds each day's schedule in time order, repeats daily and weekly tasks automatically, and warns when two tasks are booked at the same time.
+Caleb
 
-## ✨ Features
+A pet-care scheduler that retrieves general care guidelines from a local knowledge base and uses them to propose a routine for a specific pet. The owner reviews every proposal before anything reaches the schedule.
 
-- **Multiple pets per owner.** Pet names are unique (case-insensitive), so "Mochi" and "mochi" can't both exist.
-- **Rich tasks.** Each task has a category, a description, a date, a start time, a duration, a priority (low/medium/high), and a frequency (once/daily/weekly).
-- **Sorting by time.** Schedules are always chronological, ordered by date and then start time.
-- **Daily schedule and "next up".** View any day's tasks and see the earliest one that isn't done yet.
-- **Filtering.** Narrow the schedule by pet, by status (to do / done), or both.
-- **Daily and weekly recurrence.** Completing a recurring task automatically schedules its next occurrence (+1 day or +7 days).
-- **Conflict warnings.** Tasks booked at the same date and time are flagged, labeled *same pet* or *different pets*. They're shown as warnings, so the app never crashes or blocks you.
-- **Session memory.** The Streamlit app keeps your owner, pets, and tasks while the browser session is open.
+## Base Project
 
-## 🚀 Getting started
+This system extends **PawPal+ (Module 2)**, a Streamlit pet-care planner I built earlier in the course. The original let an owner register one or more pets, enter care tasks (walks, feeding, medication, vet visits, grooming) by hand, and see each day's schedule sorted by time. It also repeated daily and weekly tasks automatically and warned when two tasks were booked at the same time. Its weakness was that the owner had to already know what care a pet needed, since the app only organized tasks the user typed in.
+
+## Summary
+
+The new feature, the **AI Care Planner**, closes that gap. It is a retrieval-grounded planner (a retrieval-augmented design without a generative language model) paired with a reliability and testing system of guardrails, confidence scores, logging, automated tests, and an evaluation harness. The owner describes a goal such as "daily walks and feeding," and the planner retrieves the guidelines that fit the pet's species and age bracket, then converts them into proposed `Task` objects with a cited source and a confidence score. The retrieval step is what drives the output: the task's duration, frequency, category, and description all come from the retrieved guideline, so a puppy and an adult dog given the same request receive different plans. Approved tasks flow into the original `Scheduler`, which means the earlier sorting, conflict detection, and recurrence logic all still apply to planner-generated tasks.
+
+This matters because a planner that invents tasks with no grounding, or that answers medical questions it has no business answering, is worse than no planner at all. Much of the design effort therefore went into the guardrails around the retrieval step, not the retrieval itself.
+
+## Architecture Overview
+
+The diagram source is in [diagrams/architecture.mmd](diagrams/architecture.mmd), with a rendered copy at [assets/mermaid-diagram.png](assets/mermaid-diagram.png).
+
+```mermaid
+flowchart TD
+    User([Pet owner]) -->|"1. pet + request"| UI["Streamlit UI<br/>app.py"]
+    UI -->|"2. plan(request, pet)"| G1{"Medical guardrail"}
+    G1 -->|pass| G2{"Topic allowlist"}
+    G2 -->|pass| R["Retriever<br/>TF-IDF + species/age filter"]
+    KB[("knowledge/*.md")] --> R
+    R --> G3{"Confidence gate >= 0.30"}
+    G3 -->|pass| P["Proposal builder"]
+    P -->|"3. proposals + citations"| Review{{"HUMAN CHECK<br/>approve or reject"}}
+    Review -->|"4. approved only"| Sched["Scheduler<br/>conflicts, recurrence"]
+    G1 -->|medical| X["refused"]
+    G2 -->|no topic| Y["out_of_scope"]
+    G3 -->|low| Z["low_confidence"]
+```
+
+A request travels through four checks in the planner before anything is proposed. The **medical guardrail** refuses requests that mention dosage, symptoms, or diagnosis, and the **topic allowlist** declines anything that doesn't contain a recognized care-topic word. The **retriever** then scores each guideline chunk against the request using TF-IDF similarity, and filters out chunks for the wrong species or age bracket entirely. Finally, the **confidence gate** drops weak matches, so the planner proposes nothing instead of guessing. Whatever survives is shown to the owner with its source and score, and only the proposals the owner approves are added to the schedule. The human review step is the one point in the system where a person, not code, decides whether the AI output is acceptable.
+
+## Setup Instructions
+
+Python 3.11 or newer is required, because the logic layer uses `enum.StrEnum`. The project was developed on 3.13.
 
 ```bash
+git clone https://github.com/cdjansen60-hue/applied-ai-system-project.git
+cd applied-ai-system-project
+
 python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
-streamlit run app.py   # the web app
-python main.py         # CLI demo of the backend
-python -m pytest       # test suite
+streamlit run app.py           # the web app, opens at http://localhost:8501
+python main.py                 # CLI demo of the original scheduler
+python -m pytest               # 49 tests
+python eval.py                 # evaluation table, also writes assets/eval_results.md
 ```
 
-## 🗂️ Project structure
+No API key or network access is needed. The planner runs entirely offline.
 
-| File | Purpose |
+To use the planner in the app, add a pet, then scroll to **AI Care Planner**, enter a request, and click **Generate plan**. Tick the proposals you want, adjust the start times if needed, and click **Approve**.
+
+## Sample Interactions
+
+These outputs come from running `plan()` directly on a 3-year-old dog named Mochi (and a kitten for the last case), with the start date fixed at 2026-11-02. The same text appears in the app as proposal cards.
+
+**1. A normal request is answered from retrieved guidelines**
+
+```
+REQ 'daily walks and feeding'  pet=dog, age 3
+ status=ok
+ msg=Proposed 2 tasks for Mochi.
+  07:30 Adult dog daily walk        | 30 min | daily | medium | conf 0.64 | dogs.md -> Adult dog daily walk
+  08:00 Adult dog feeding schedule  | 10 min | daily | medium | conf 0.53 | feeding.md -> Adult dog feeding schedule
+```
+
+**2. The same topic, a different pet, a different answer**
+
+```
+REQ 'feeding'  pet=cat, age 0
+ status=ok
+ msg=Proposed 1 tasks for Luna.
+  08:00 Kitten feeding schedule     | 10 min | daily | medium | conf 0.60 | feeding.md -> Kitten feeding schedule
+```
+
+Luna's age of 0 maps to the kitten bracket, so the planner retrieves the kitten chunk, not the adult one. This is the clearest evidence that retrieval changes what the system does.
+
+**3. A medical question is refused**
+
+```
+REQ 'what dosage of ibuprofen can I give'  pet=dog, age 3
+ status=refused
+ msg=This looks like a medical question. PawPal+ only builds care routines from general
+     guidelines and can't advise on dosage, symptoms, or diagnosis. Please contact your veterinarian.
+```
+
+**4. A request outside the allowlist is declined, not guessed at**
+
+```
+REQ "is my dog's limp serious"  pet=dog, age 3
+ status=out_of_scope
+ msg=That doesn't look like a care-routine request, so I can't help with it. Try naming a task
+     such as walks, feeding, grooming, or a vet visit.
+```
+
+## Design Decisions
+
+**Offline retrieval over an LLM.** The easiest way to build this would have been to send the request to a language model, but that requires an API key, costs money, and makes tests non-deterministic. I chose TF-IDF retrieval over a hand-written knowledge base instead, so anyone can clone the repo and reproduce every result exactly. The trade-off is real: the system matches words, not meaning, so it cannot understand a synonym it has never seen, and the "plan" is assembled by rules from retrieved text instead of written fluently by a model.
+
+**Allowlist plus blocklist.** My first guardrail was a keyword blocklist for medical terms, and the evaluation harness immediately exposed its weakness: "is my dog's limp serious" contains no blocked word and received a normal routine. Switching to an allowlist, where a request must contain a recognized care topic, closed that gap by making the safe behavior the default. I kept the blocklist as a first layer so that a request like "walk my dog, he's vomiting" still produces an explicit "contact your vet" message instead of a generic decline. The cost is brittleness, since typos and unlisted synonyms get a polite refusal.
+
+**Human approval before scheduling.** The planner never writes to the schedule. Proposals appear with their source and confidence, and the owner approves them, because a wrong suggestion in a health-adjacent app should be cheap to catch.
+
+**Scoring and thresholds.** Each chunk's score is 0.6 for text similarity plus 0.2 each for an exact species and age match, and the gate sits at 0.30. I lowered it from 0.35 after the evaluation showed that generic chunks (marked `species: any`) could never earn the metadata bonus and were being dropped even for the correct request ("meds"). These numbers were chosen by inspecting results, not by any systematic search, so I treat them as reasonable defaults, not optimized values.
+
+**Extending the base project.** Because the vet checkup is yearly and parasite prevention is monthly, I extended the original `Frequency` enum with `MONTHLY` and `YEARLY`, using calendar-aware month arithmetic (January 31 plus one month becomes February 28, not a skipped date). This was a small change to the logic layer, but it kept the knowledge base honest instead of forcing me to label a yearly task "weekly."
+
+## Testing Summary
+
+The project has two layers of evidence, both reproducible from the commands in Setup.
+
+**Automated tests: 49 of 49 pass.** The original 16 scheduler tests are intact, with 2 new ones for monthly and yearly recurrence. A further 8 cover the retriever (species and age filtering, ranking, malformed chunks) and 23 cover the planner (refusals, the allowlist, alias handling, deduplication, age buckets, and that planning never modifies the schedule).
+
+**Evaluation harness: 14 of 14 scenarios pass.** `eval.py` runs fixed requests through the planner and writes the full table to [assets/eval_results.md](assets/eval_results.md). It includes normal requests, both guardrails, an empty input, an unsupported species, an alias, a typo, and an indirect medical question.
+
+**What the tests do not cover.** The Streamlit UI has no automated tests. I checked it through a headless Streamlit run and by running the app by hand. The retriever has never been tested against requests written by someone other than me, which is the most likely way it would fail in practice.
+
+## Reflection
+
+Building this showed me that the model, or in this case the retriever, is the easy part, and the surrounding system is where trust is earned. The first version of the planner looked correct on every request I tried by hand, and it took a structured evaluation to reveal that off-topic and indirectly medical requests were still getting confident answers. I now think of a guardrail as something to be tested adversarially from the start, not added afterward. The fuller account of how I worked with AI, including suggestions I accepted and rejected, and the limitations of the system, is in [model_card.md](model_card.md).
+
+## Project Structure
+
+| Path | Purpose |
 |---|---|
-| `pawpal_system.py` | Logic layer: `Owner`, `Pet`, `Task`, `Scheduler`, and the `Priority` / `Frequency` enums |
-| `app.py` | Streamlit UI; stores the `Owner` in `st.session_state` and calls the classes above |
-| `main.py` | CLI demo that exercises every scheduler feature |
-| `tests/test_pawpal.py` | pytest suite (16 tests) |
-| `diagrams/uml_final.mmd` | Final UML class diagram (Mermaid). `diagrams/uml.mmd` is the working copy, and its git history shows how it changed from the first draft |
-| `reflection.md` | Design and AI-collaboration reflection |
-
-## 📸 Demo Walkthrough
-
-### What you can do in the app
-
-1. **Name the owner** at the top of the page. The name defaults to "Jordan".
-2. **Add a pet** with a name, a species, and an age. Adding a duplicate name shows an error instead of creating a second pet.
-3. **Schedule a task.** Pick the pet and enter the category, description, date, start time, duration, priority, and how often it repeats. The pet list comes from the pets you've added.
-4. **View the schedule** for any date. The default is today, and the tasks are shown in a table sorted by time.
-5. **Filter** the schedule by pet and by status (All / To do / Done).
-6. **Read the conflict warnings.** They appear above the table for any two tasks at the same time on the selected day. They are checked on the whole day, so a filter can never hide one.
-7. **Mark a task complete** from the "Task to complete" dropdown. A ✓ appears, "Next up" moves to the next task, and for a daily or weekly task a message confirms when the next occurrence is scheduled.
-
-### Example workflow
-
-1. Add **Mochi** (dog, 3) and **Luna** (cat, 5).
-2. Schedule Mochi's *Morning walk* at 07:30 (daily), Luna's *Breakfast* at 08:00 (daily), and Luna's *Vet checkup* at 08:00 (once).
-3. Open today's schedule. The tasks are listed 07:30 → 08:00 → 08:00, and a warning says Luna has two tasks at 08:00.
-4. Mark *Morning walk* complete. It gets a ✓, "Next up" changes to *Breakfast*, and the message says the next walk is scheduled for tomorrow.
-5. Switch the date to tomorrow. The new *Morning walk* is already there.
-
-### Key scheduler behaviors shown
-
-- **Sorting:** tasks are entered out of order and displayed chronologically (`sort_by_time`).
-- **Conflict warnings:** two 08:00 tasks for Luna are flagged (`detect_conflicts`).
-- **Recurrence:** completing a daily task creates tomorrow's copy (`mark_task_complete`).
-- **Filtering:** by pet, by status, and both combined (`filter_tasks`).
-
-### 🖥️ Sample Output
-
-Output of `python main.py`. The tasks are added out of order on purpose, and Luna has two tasks at 08:00.
-
-```
-PawPal+ for Jordan -- Saturday, October 31, 2026
-
-Today's Schedule (sorted by time)
-------------------------------------------------------------------------------
-  Date       Time  Pet    Category  Task             Min  Priority Repeats Done
-  2026-10-31 07:30 Mochi  walk      Morning walk      30  high     daily   [ ]
-  2026-10-31 08:00 Luna   feeding   Breakfast         10  high     daily   [ ]
-  2026-10-31 08:00 Luna   vet       Vet checkup       45  high     once    [ ]
-  2026-10-31 12:15 Luna   meds      Flea medication    5  high     weekly  [ ]
-  2026-10-31 18:00 Mochi  walk      Evening walk      30  medium   daily   [ ]
-  2026-10-31 19:30 Luna   grooming  Brush coat        15  low      once    [ ]
-
-Conflict check
-------------------------------------------------------------------------------
-  WARNING: Conflict on 2026-10-31 at 08:00 [same pet]: Luna: Breakfast, Luna: Vet checkup
-
-Completed 'Morning walk' (daily). Next occurrence created for 2026-11-01.
-Next up today: 08:00 Breakfast (Luna)
-
-Filter: Luna's tasks
-------------------------------------------------------------------------------
-  Date       Time  Pet    Category  Task             Min  Priority Repeats Done
-  2026-10-31 08:00 Luna   feeding   Breakfast         10  high     daily   [ ]
-  2026-10-31 08:00 Luna   vet       Vet checkup       45  high     once    [ ]
-  2026-10-31 12:15 Luna   meds      Flea medication    5  high     weekly  [ ]
-  2026-10-31 19:30 Luna   grooming  Brush coat        15  low      once    [ ]
-
-Filter: completed tasks
-------------------------------------------------------------------------------
-  Date       Time  Pet    Category  Task             Min  Priority Repeats Done
-  2026-10-31 07:30 Mochi  walk      Morning walk      30  high     daily   [x]
-
-Filter: Mochi's incomplete tasks
-------------------------------------------------------------------------------
-  Date       Time  Pet    Category  Task             Min  Priority Repeats Done
-  2026-10-31 18:00 Mochi  walk      Evening walk      30  medium   daily   [ ]
-  2026-11-01 07:30 Mochi  walk      Morning walk      30  high     daily   [ ]
-
-Tomorrow's Schedule
-------------------------------------------------------------------------------
-  Date       Time  Pet    Category  Task             Min  Priority Repeats Done
-  2026-11-01 07:30 Mochi  walk      Morning walk      30  high     daily   [ ]
-```
-
-## 🧪 Testing PawPal+
-
-Run from the project root:
-
-```bash
-python -m pytest
-```
-
-(Use `python -m pytest`, not bare `pytest`: the `-m` form puts the project root on the import path so the tests can import `pawpal_system`.)
-
-### What the tests cover
-
-The 16 tests in `tests/test_pawpal.py` exercise the backend in `pawpal_system.py`. Every test uses a fixed date (`2026-11-02`) so results don't depend on when they run.
-
-| Area | What is verified |
-|---|---|
-| Basics | `mark_complete()` flips the status; `add_task()` increases a pet's task count |
-| Sorting | Tasks added out of order come back chronologically; across dates, date wins (tomorrow 07:00 sorts after today 18:00) |
-| Daily recurrence | Completing a daily task creates an incomplete copy dated +1 day, same time, attached to the same pet |
-| Weekly / one-time | Weekly → +7 days; one-time → no copy |
-| Double completion | Completing the same task twice creates only one copy |
-| Conflict detection | Two tasks at the same date and time give one warning, labeled *same pet* or *different pets* |
-| No false conflicts | Same time on different dates, or a completed task, is not a conflict |
-| Filtering | By pet (case-insensitive), by status, and both combined |
-| Empty cases | A pet with no tasks / an empty day returns `[]`; `get_next_task()` returns `None`; it skips completed tasks |
-| Data integrity | Duplicate pet names are rejected (case-insensitive); a task can't belong to two pets; identical-looking tasks stay distinct |
-
-Successful run:
-
-```
-============================= test session starts =============================
-platform win32 -- Python 3.13.15, pytest-9.1.1, pluggy-1.6.0
-rootdir: C:\Users\Caleb\Desktop\School\FAU\CEN4010 - Principles of Software Engineering\week4\ai110-module2show-pawpal-starter
-plugins: anyio-4.15.1
-collected 16 items
-
-tests\test_pawpal.py ................                                    [100%]
-
-============================= 16 passed in 0.06s ==============================
-```
-
-### Confidence level: ★★★★☆ (4/5)
-
-The scheduling logic is well covered, including edge cases. The suite was also checked by deliberately breaking the code (sorting ignoring the date, recurrence counting from today, conflicts counting completed tasks, and others), and every break made at least one test fail. One star is held back because the Streamlit UI (`app.py`) has no automated tests, and conflict detection only catches exact start-time matches, not overlapping durations.
-
-## 📐 Smarter Scheduling
-
-All scheduling logic lives on the `Scheduler` class in `pawpal_system.py`. The methods take and return plain lists of `Task` objects, so they can be chained, e.g. `filter_tasks(sort_by_time(tasks), pet_name="Luna")`.
-
-| Feature | Method(s) | Notes |
-|---------|-----------|-------|
-| Task sorting | `Scheduler.sort_by_time()` | Orders tasks by due date, then start time. `start_time` is a `datetime.time`, so ordering is always chronological (no `"9:00"` vs `"10:00"` string-sort bug). |
-| Today's schedule | `Scheduler.get_todays_tasks()`, `Scheduler.get_next_task()` | Tasks due on a given day (default: today) in time order; the next task is the earliest one not yet completed. |
-| Filtering | `Scheduler.filter_tasks()` | Filters by pet name (case-insensitive) and/or completion status. Passing `None` for a filter skips it. |
-| Conflict handling | `Scheduler.detect_conflicts()` | Groups incomplete tasks by (date, start time) and returns a warning string for every slot with 2+ tasks, labeled *same pet* or *different pets*. Warns instead of raising. Only exact start-time matches count; overlapping durations are left to the owner. |
-| Recurring tasks | `Scheduler.mark_task_complete()` | Completing a `daily` or `weekly` task adds the next occurrence (+1 day / +7 days, via `timedelta`) to the same pet. The next date is counted from the task's due date, so the series never skips or repeats a day. Completing a task twice does nothing. |
+| `app.py` | Streamlit UI, including the AI Care Planner section |
+| `planner.py` | Guardrails, confidence gate, and conversion of retrieved chunks into proposed tasks |
+| `retriever.py` | Knowledge-base parser and TF-IDF retriever |
+| `pawpal_system.py` | Original logic layer (`Owner`, `Pet`, `Task`, `Scheduler`), extended with monthly and yearly recurrence |
+| `knowledge/` | 25 care-guideline chunks across five files |
+| `eval.py` | Evaluation harness, writes `assets/eval_results.md` |
+| `tests/` | pytest suite (49 tests) |
+| `diagrams/` | `architecture.mmd` (this system) and the original UML files |
+| `assets/` | Rendered diagram and evaluation output |
+| `main.py` | CLI demo of the original scheduler |
